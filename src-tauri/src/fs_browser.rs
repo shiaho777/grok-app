@@ -1,7 +1,6 @@
 //! Project-scoped filesystem browser for the right-pane resource viewer.
 //! All paths are resolved under an explicit project root (no escape).
 
-#![allow(dead_code)] // Legacy Office text-extraction helpers remain available.
 use serde::Serialize;
 use std::fs;
 use std::io::Read;
@@ -239,6 +238,7 @@ fn mime_of(ext: &str, kind: &str) -> String {
 }
 
 /// Strip XML tags and decode a few common entities for OOXML / ODF preview text.
+#[allow(dead_code)]
 fn xml_to_plain(xml: &str) -> String {
     let mut out = String::with_capacity(xml.len() / 4);
     let mut in_tag = false;
@@ -303,6 +303,7 @@ fn xml_to_plain(xml: &str) -> String {
     cleaned.trim().to_string()
 }
 
+#[allow(dead_code)]
 fn decode_entity(s: &str) -> Option<(&'static str, usize)> {
     if s.starts_with("amp;") {
         Some(("&", 4))
@@ -321,6 +322,7 @@ fn decode_entity(s: &str) -> Option<(&'static str, usize)> {
     }
 }
 
+#[allow(dead_code)]
 fn read_zip_entry_text(path: &Path, entry_name: &str) -> Result<String, String> {
     let file = fs::File::open(path).map_err(|e| format!("open zip: {e}"))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("zip: {e}"))?;
@@ -334,6 +336,7 @@ fn read_zip_entry_text(path: &Path, entry_name: &str) -> Result<String, String> 
     Ok(buf)
 }
 
+#[allow(dead_code)]
 fn read_zip_entries_matching(
     path: &Path,
     prefix: &str,
@@ -364,6 +367,7 @@ fn read_zip_entries_matching(
 }
 
 /// Extract plain text from Office Open XML / ODF packages.
+#[allow(dead_code)]
 fn extract_office_text(path: &Path, kind: &str) -> Result<String, String> {
     match kind {
         "docx" => {
@@ -794,6 +798,20 @@ fn resolve_path_buf_smart(project_root: Option<&str>, path: &str) -> Result<Path
 
     // 2) Relative: project_root/rel, then parent(project)/rel, then suffix
     let rel = raw.trim_start_matches("./");
+    // Relative inputs must stay under the project root: `..` (or a drive /
+    // absolute form that survived normalization) would let
+    // `root.join(rel)` escape via OS resolution, and the result is then
+    // granted in path_scope + readable — the same escape lexical_join
+    // rejects for the project-relative fs_* commands.
+    let rel_components_ok = std::path::Path::new(rel).components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    });
+    if !rel_components_ok {
+        return Err("path escapes project root".into());
+    }
     if let Some(root) = project_root {
         let root_pb = PathBuf::from(root);
         if root_pb.is_dir() {
@@ -1781,5 +1799,30 @@ mod tests {
         p.push(format!("grok-fs-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn open_path_smart_rejects_parent_escape() {
+        // `..` must not resolve outside the project root (the joined result
+        // would otherwise be granted in path_scope and readable).
+        let dir = tempfile_dir();
+        let project = dir.join("proj");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(dir.join("secret.txt"), b"secret").unwrap();
+
+        let r = open_path_smart(Some(project.to_str().unwrap()), "../secret.txt");
+        assert!(r.is_err(), "{r:?}");
+
+        let r2 = open_path_smart(Some(project.to_str().unwrap()), "docs/../../../secret.txt");
+        assert!(r2.is_err(), "{r2:?}");
+
+        // Absolute paths outside the project are still allowed (existing
+        // behavior for chat cards citing absolute paths).
+        let abs = resolve_path_smart(
+            Some(project.to_str().unwrap()),
+            dir.join("secret.txt").to_str().unwrap(),
+        );
+        assert!(abs.is_ok(), "{abs:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
