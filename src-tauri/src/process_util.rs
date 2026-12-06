@@ -3,6 +3,7 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
+use std::process::Stdio;
 use std::thread;
 
 /// User home directory.
@@ -292,6 +293,98 @@ pub fn apply_cli_env_tokio(cmd: &mut tokio::process::Command) {
     ensure_home_env_tokio(cmd);
     if let Some(path_env) = enriched_path_env() {
         cmd.env("PATH", path_env);
+    }
+}
+
+pub fn run_cli_with_timeout(
+    program: &str,
+    args: &[String],
+    timeout_secs: u64,
+    apply_env: Option<fn(&mut StdCommand)>,
+) -> Result<(String, String, bool), String> {
+    thread::scope(|scope| {
+        thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| error.to_string())?;
+                runtime.block_on(async {
+                    use tokio::io::AsyncReadExt;
+
+                    let mut command = StdCommand::new(program);
+                    command.args(args);
+                    if let Some(apply_env) = apply_env {
+                        apply_env(&mut command);
+                    }
+                    command.stdin(Stdio::null());
+                    command.stdout(Stdio::piped());
+                    command.stderr(Stdio::piped());
+                    let mut child = tokio::process::Command::from(command)
+                        .kill_on_drop(true)
+                        .spawn()
+                        .map_err(|error| error.to_string())?;
+                    let mut stdout = child.stdout.take().expect("stdout is piped");
+                    let mut stderr = child.stderr.take().expect("stderr is piped");
+                    let mut output = Vec::new();
+                    let mut errors = Vec::new();
+                    let capture = async {
+                        let (status, _, _) = tokio::try_join!(
+                            child.wait(),
+                            stdout.read_to_end(&mut output),
+                            stderr.read_to_end(&mut errors),
+                        )?;
+                        Ok::<_, std::io::Error>(status)
+                    };
+                    let result =
+                        tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), capture)
+                            .await;
+                    match result {
+                        Ok(Ok(status)) => Ok((
+                            String::from_utf8_lossy(&output).trim().to_string(),
+                            String::from_utf8_lossy(&errors).trim().to_string(),
+                            status.success(),
+                        )),
+                        Ok(Err(error)) => {
+                            let _ = child.kill().await;
+                            Err(error.to_string())
+                        }
+                        Err(_) => {
+                            let _ = child.kill().await;
+                            Err(format!("cli {program} timed out after {timeout_secs}s"))
+                        }
+                    }
+                })
+            })
+            .map_err(|error| error.to_string())?
+            .join()
+            .map_err(|_| format!("cli {program} worker panicked"))?
+    })
+}
+
+#[cfg(all(test, unix))]
+mod timeout_tests {
+    use super::run_cli_with_timeout;
+
+    #[test]
+    fn captures_output_larger_than_a_pipe_buffer() {
+        let args = vec![
+            "-c".into(),
+            "head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2; exit 7".into(),
+        ];
+        let (stdout, stderr, success) = run_cli_with_timeout("/bin/sh", &args, 3, None).unwrap();
+        assert_eq!(stdout.len(), 131072);
+        assert_eq!(stderr.len(), 131072);
+        assert!(!success);
+    }
+
+    #[test]
+    fn times_out_a_child_without_waiting_for_its_natural_exit() {
+        let args = vec!["-c".into(), "exec sleep 30".into()];
+        let started = std::time::Instant::now();
+        let error = run_cli_with_timeout("/bin/sh", &args, 1, None).unwrap_err();
+        assert_eq!(error, "cli /bin/sh timed out after 1s");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 }
 

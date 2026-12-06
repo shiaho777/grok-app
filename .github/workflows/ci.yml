@@ -137,8 +137,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Write-Host "=== cargo test --no-run ==="
-          cargo test --no-run
+          $messages = @(cargo test --no-run --message-format=json-render-diagnostics)
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exes = @($messages | ForEach-Object {
+            $artifact = $_ | ConvertFrom-Json
+            if ($artifact.reason -eq 'compiler-artifact' -and $artifact.profile.test -and $artifact.executable) {
+              Get-Item -LiteralPath $artifact.executable
+            }
+          } | Sort-Object FullName -Unique)
+          if (-not $exes.Count) { throw "Cargo reported no test harness executables" }
 
           # Locate mt.exe (Windows SDK or MSVC host tools). Prefer Windows Kits —
           # VS 2026 images sometimes omit mt next to dumpbin under VC\Tools\MSVC.
@@ -174,14 +181,6 @@ jobs:
 
           $manifest = Join-Path (Get-Location) "windows-test-manifest.xml"
           if (-not (Test-Path -LiteralPath $manifest)) { throw "missing $manifest" }
-
-          $exes = @(Get-ChildItem -Path "target\debug\deps" -Filter "grok_app_lib-*.exe" -ErrorAction SilentlyContinue)
-          if (-not $exes.Count) {
-            # Fallback: any freshly built test harness under deps
-            $exes = @(Get-ChildItem -Path "target\debug\deps" -Filter "*-*.exe" -ErrorAction SilentlyContinue |
-              Where-Object { $_.Name -notmatch 'build_script|deps_dir' })
-          }
-          if (-not $exes.Count) { throw "no test harness exe found under target\debug\deps" }
 
           foreach ($exe in $exes) {
             Write-Host "Embedding Common Controls v6 manifest into $($exe.Name)"
