@@ -296,128 +296,96 @@ pub fn apply_cli_env_tokio(cmd: &mut tokio::process::Command) {
     }
 }
 
-/// Run a CLI binary with a hard timeout, returning (stdout, stderr, ok).
-///
-/// Spawn keeps the `Child` inside the worker thread's scope with a
-/// `KillHandle` shared to this side through a small mutex cell: on timeout the
-/// child is killed and reaped, so neither the worker thread nor the CLI
-/// process outlives the call. A plain `Command::output()` + `recv_timeout`
-/// pattern leaks both — the thread stays blocked in `wait_with_output()`
-/// forever (no `JoinHandle` is kept) and nothing ever kills the child, so
-/// repeated timed-out calls pile up orphan CLI processes.
-///
-/// `apply_env` is an optional env hook applied before spawn (callers use it
-/// for PATH / HOME / no-window policy). The timeout error is
-/// `"cli {program} timed out after {timeout_secs}s"`.
 pub fn run_cli_with_timeout(
     program: &str,
     args: &[String],
     timeout_secs: u64,
     apply_env: Option<fn(&mut StdCommand)>,
 ) -> Result<(String, String, bool), String> {
-    // The worker hands the spawned Child to this side through `shared`, then
-    // polls until the child exits OR the kill flag flips. The timeout branch
-    // flips the flag and kills the child, so neither the thread nor the CLI
-    // process outlives the call.
-    let shared: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
-    let kill_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (tx, rx) = std::sync::mpsc::channel();
-    let program_owned = program.to_string();
-    let args_owned: Vec<String> = args.to_vec();
-    let worker_shared = std::sync::Arc::clone(&shared);
-    let worker_kill = std::sync::Arc::clone(&kill_flag);
-    thread::Builder::new()
-        .name(format!("cli-timeout-{program}"))
-        .spawn(move || {
-            let mut cmd = StdCommand::new(&program_owned);
-            cmd.args(&args_owned);
-            if let Some(apply) = apply_env {
-                apply(&mut cmd);
-            }
-            cmd.stdout(Stdio::piped());
-            cmd.stderr(Stdio::piped());
-            let result = match cmd.spawn() {
-                Ok(child) => {
-                    if let Ok(mut slot) = worker_shared.lock() {
-                        *slot = Some(child);
+    thread::scope(|scope| {
+        thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| error.to_string())?;
+                runtime.block_on(async {
+                    use tokio::io::AsyncReadExt;
+
+                    let mut command = StdCommand::new(program);
+                    command.args(args);
+                    if let Some(apply_env) = apply_env {
+                        apply_env(&mut command);
                     }
-                    // Wait loop: take the child back out and wait on it. The
-                    // kill side may already be killing it via the slot.
-                    let mut taken = worker_shared.lock().ok().and_then(|mut s| s.take());
-                    let mut out: std::io::Result<std::process::Output> =
-                        Err(std::io::Error::other("child slot lost"));
-                    if let Some(ref mut c) = taken {
-                        loop {
-                            match c.try_wait() {
-                                Ok(Some(status)) => {
-                                    // Collect piped output by reading is not
-                                    // possible post-exit via try_wait; use
-                                    // wait_with_output-equivalent: we kept
-                                    // the pipes, so read them now.
-                                    let stdout = c.stdout.take();
-                                    let stderr = c.stderr.take();
-                                    out = Ok(std::process::Output {
-                                        status,
-                                        stdout: read_pipe_to_end(stdout),
-                                        stderr: read_pipe_to_end(stderr),
-                                    });
-                                    break;
-                                }
-                                Ok(None) => {
-                                    if worker_kill.load(std::sync::atomic::Ordering::Relaxed) {
-                                        let _ = c.kill();
-                                        let _ = c.wait();
-                                        out = Err(std::io::Error::other("killed after timeout"));
-                                        break;
-                                    }
-                                    thread::sleep(std::time::Duration::from_millis(25));
-                                }
-                                Err(e) => {
-                                    out = Err(e);
-                                    break;
-                                }
-                            }
+                    command.stdin(Stdio::null());
+                    command.stdout(Stdio::piped());
+                    command.stderr(Stdio::piped());
+                    let mut child = tokio::process::Command::from(command)
+                        .kill_on_drop(true)
+                        .spawn()
+                        .map_err(|error| error.to_string())?;
+                    let mut stdout = child.stdout.take().expect("stdout is piped");
+                    let mut stderr = child.stderr.take().expect("stderr is piped");
+                    let mut output = Vec::new();
+                    let mut errors = Vec::new();
+                    let capture = async {
+                        let (status, _, _) = tokio::try_join!(
+                            child.wait(),
+                            stdout.read_to_end(&mut output),
+                            stderr.read_to_end(&mut errors),
+                        )?;
+                        Ok::<_, std::io::Error>(status)
+                    };
+                    let result =
+                        tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), capture)
+                            .await;
+                    match result {
+                        Ok(Ok(status)) => Ok((
+                            String::from_utf8_lossy(&output).trim().to_string(),
+                            String::from_utf8_lossy(&errors).trim().to_string(),
+                            status.success(),
+                        )),
+                        Ok(Err(error)) => {
+                            let _ = child.kill().await;
+                            Err(error.to_string())
+                        }
+                        Err(_) => {
+                            let _ = child.kill().await;
+                            Err(format!("cli {program} timed out after {timeout_secs}s"))
                         }
                     }
-                    out
-                }
-                Err(e) => Err(e),
-            };
-            let _ = tx.send(result);
-        })
-        .map_err(|e| format!("spawn worker: {e}"))?;
-
-    let delivered = rx.recv_timeout(std::time::Duration::from_secs(timeout_secs));
-    match delivered {
-        Ok(Ok(output)) => {
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            Ok((stdout, stderr, output.status.success()))
-        }
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => {
-            // Timeout: kill + reap the wedged child; the worker's loop sees
-            // the flag / reaps and exits.
-            kill_flag.store(true, std::sync::atomic::Ordering::Relaxed);
-            if let Ok(mut slot) = shared.lock() {
-                if let Some(child) = slot.as_mut() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-            Err(format!("cli {program} timed out after {timeout_secs}s"))
-        }
-    }
+                })
+            })
+            .map_err(|error| error.to_string())?
+            .join()
+            .map_err(|_| format!("cli {program} worker panicked"))?
+    })
 }
 
-/// Drain a piped child stream (stdout or stderr) into a byte vector.
-fn read_pipe_to_end<R: std::io::Read>(pipe: Option<R>) -> Vec<u8> {
-    let mut buf = Vec::new();
-    if let Some(mut p) = pipe {
-        let _ = p.read_to_end(&mut buf);
+#[cfg(all(test, unix))]
+mod timeout_tests {
+    use super::run_cli_with_timeout;
+
+    #[test]
+    fn captures_output_larger_than_a_pipe_buffer() {
+        let args = vec![
+            "-c".into(),
+            "head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2; exit 7".into(),
+        ];
+        let (stdout, stderr, success) = run_cli_with_timeout("/bin/sh", &args, 3, None).unwrap();
+        assert_eq!(stdout.len(), 131072);
+        assert_eq!(stderr.len(), 131072);
+        assert!(!success);
     }
-    buf
+
+    #[test]
+    fn times_out_a_child_without_waiting_for_its_natural_exit() {
+        let args = vec!["-c".into(), "exec sleep 30".into()];
+        let started = std::time::Instant::now();
+        let error = run_cli_with_timeout("/bin/sh", &args, 1, None).unwrap_err();
+        assert_eq!(error, "cli /bin/sh timed out after 1s");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
 }
 
 /// Build a `std::process::Command` with Windows console hidden (Fixes #162)
